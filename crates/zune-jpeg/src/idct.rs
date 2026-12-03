@@ -94,6 +94,17 @@ pub fn choose_idct_4x4_func(_options: &DecoderOptions) -> IDCTPtr {
             };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    #[cfg(feature = "neon")]
+    {
+        if _options.use_neon() {
+            debug!("Using vector integer IDCT (4x4 NEON)");
+            return |a: &mut [i32; 64], b: &mut [i16], c: usize| {
+                // SAFETY: `options.use_neon()` only returns true if neon is supported.
+                unsafe { neon::idct4x4_neon(a,b,c) }
+            };
+        }
+    }
 
     scalar::idct4x4
 }

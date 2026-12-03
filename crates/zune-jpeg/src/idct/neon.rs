@@ -278,3 +278,198 @@ mod test {
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// 4x4 IDCT (aarch64 NEON)
+//
+// Bit-exact port of `crate::idct::scalar::idct4x4`.  The coefficient block is
+// only populated in its top-left 4x4 corner; the vertical pass produces eight
+// rows of four columns and the horizontal pass expands those into eight rows
+// of eight samples.  All integer arithmetic wraps exactly like the scalar
+// implementation.
+// ---------------------------------------------------------------------------
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn transpose4x4_i32(
+    r0: int32x4_t, r1: int32x4_t, r2: int32x4_t, r3: int32x4_t,
+) -> (int32x4_t, int32x4_t, int32x4_t, int32x4_t) {
+    let t0 = vtrn1q_s32(r0, r1);
+    let t1 = vtrn2q_s32(r0, r1);
+    let t2 = vtrn1q_s32(r2, r3);
+    let t3 = vtrn2q_s32(r2, r3);
+    (
+        vcombine_s32(vget_low_s32(t0), vget_low_s32(t2)),
+        vcombine_s32(vget_low_s32(t1), vget_low_s32(t3)),
+        vcombine_s32(vget_high_s32(t0), vget_high_s32(t2)),
+        vcombine_s32(vget_high_s32(t1), vget_high_s32(t3)),
+    )
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn transpose4x4_i16(
+    r0: int16x4_t, r1: int16x4_t, r2: int16x4_t, r3: int16x4_t,
+) -> (int16x4_t, int16x4_t, int16x4_t, int16x4_t) {
+    let t0 = vtrn1_s16(r0, r1);
+    let t1 = vtrn2_s16(r0, r1);
+    let t2 = vtrn1_s16(r2, r3);
+    let t3 = vtrn2_s16(r2, r3);
+    let s0 = vreinterpret_s32_s16(t0);
+    let s1 = vreinterpret_s32_s16(t1);
+    let s2 = vreinterpret_s32_s16(t2);
+    let s3 = vreinterpret_s32_s16(t3);
+    (
+        vreinterpret_s16_s32(vtrn1_s32(s0, s2)),
+        vreinterpret_s16_s32(vtrn1_s32(s1, s3)),
+        vreinterpret_s16_s32(vtrn2_s32(s0, s2)),
+        vreinterpret_s16_s32(vtrn2_s32(s1, s3)),
+    )
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn clamp_narrow_4x4(a: int32x4_t) -> int16x4_t {
+    let lo = vdupq_n_s32(0);
+    let hi = vdupq_n_s32(255);
+    vmovn_s32(vminq_s32(vmaxq_s32(a, lo), hi))
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn idct4x4_rows(
+    r0: int32x4_t, r1: int32x4_t, r2: int32x4_t, r3: int32x4_t,
+    out: *mut i16, stride: usize,
+) {
+    // c*: one vector per column, lanes are the four rows of this group.
+    let (c0, c1, c2, c3) = transpose4x4_i32(r0, r1, r2, r3);
+
+    let t0 = vaddq_s32(vshlq_n_s32::<12>(c0), vdupq_n_s32(SCALE_BITS));
+    let t2 = vmulq_n_s32(c2, 2217);
+    let t3 = vmulq_n_s32(c2, 5352);
+    let x0 = vaddq_s32(t0, t3);
+    let x3 = vsubq_s32(t0, t3);
+    let x1 = vaddq_s32(t0, t2);
+    let x2 = vsubq_s32(t0, t2);
+
+    let p5 = vmulq_n_s32(vaddq_s32(c3, c1), 4816);
+    let p1 = vaddq_s32(p5, vmulq_n_s32(c1, -3685));
+    let p2 = vaddq_s32(p5, vmulq_n_s32(c3, -10497));
+    let q3 = vaddq_s32(p5, vmulq_n_s32(c1, 867));
+    let q2 = vaddq_s32(p5, vmulq_n_s32(c3, -5945));
+    let q1 = vaddq_s32(p2, vmulq_n_s32(c1, -1597));
+    let q0 = vaddq_s32(p1, vmulq_n_s32(c3, -8034));
+
+    let e0 = clamp_narrow_4x4(vshrq_n_s32::<17>(vaddq_s32(x0, q3)));
+    let e1 = clamp_narrow_4x4(vshrq_n_s32::<17>(vaddq_s32(x1, q2)));
+    let e2 = clamp_narrow_4x4(vshrq_n_s32::<17>(vaddq_s32(x2, q1)));
+    let e3 = clamp_narrow_4x4(vshrq_n_s32::<17>(vaddq_s32(x3, q0)));
+    let e4 = clamp_narrow_4x4(vshrq_n_s32::<17>(vsubq_s32(x3, q0)));
+    let e5 = clamp_narrow_4x4(vshrq_n_s32::<17>(vsubq_s32(x2, q1)));
+    let e6 = clamp_narrow_4x4(vshrq_n_s32::<17>(vsubq_s32(x1, q2)));
+    let e7 = clamp_narrow_4x4(vshrq_n_s32::<17>(vsubq_s32(x0, q3)));
+
+    let (a0, a1, a2, a3) = transpose4x4_i16(e0, e1, e2, e3);
+    let (b0, b1, b2, b3) = transpose4x4_i16(e4, e5, e6, e7);
+
+    vst1q_s16(out, vcombine_s16(a0, b0));
+    vst1q_s16(out.add(stride), vcombine_s16(a1, b1));
+    vst1q_s16(out.add(2 * stride), vcombine_s16(a2, b2));
+    vst1q_s16(out.add(3 * stride), vcombine_s16(a3, b3));
+}
+
+/// 4x4 inverse DCT, bit-exact with `crate::idct::scalar::idct4x4`.
+///
+/// # Safety
+/// `out_vector` must cover `8 * stride - (stride - 8)` i16 elements, matching
+/// the contract of the other `IDCTPtr` implementations.
+#[inline]
+#[target_feature(enable = "neon")]
+pub unsafe fn idct4x4_neon(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
+    let ptr = in_vector.as_mut_ptr();
+
+    // Vertical pass over the four populated columns.
+    let l0 = vld1q_s32(ptr);
+    let l1 = vld1q_s32(ptr.add(8));
+    let l2 = vld1q_s32(ptr.add(16));
+    let l3 = vld1q_s32(ptr.add(24));
+
+    let i0 = vaddq_s32(vshlq_n_s32::<12>(l0), vdupq_n_s32(512));
+    let p1v = vmulq_n_s32(l2, 2217);
+    let p3v = vmulq_n_s32(l2, 5352);
+    let x0 = vaddq_s32(i0, p3v);
+    let x1 = vaddq_s32(i0, p1v);
+    let x2 = vsubq_s32(i0, p1v);
+    let x3 = vsubq_s32(i0, p3v);
+
+    let p5v = vmulq_n_s32(vaddq_s32(l3, l1), 4816);
+    let p1b = vaddq_s32(p5v, vmulq_n_s32(l1, -3685));
+    let p2b = vaddq_s32(p5v, vmulq_n_s32(l3, -10497));
+    let t3 = vaddq_s32(p5v, vmulq_n_s32(l1, 867));
+    let t2 = vaddq_s32(p5v, vmulq_n_s32(l3, -5945));
+    let t1 = vaddq_s32(p2b, vmulq_n_s32(l1, -1597));
+    let t0 = vaddq_s32(p1b, vmulq_n_s32(l3, -8034));
+
+    let o0 = vshrq_n_s32::<10>(vaddq_s32(x0, t3));
+    let o1 = vshrq_n_s32::<10>(vaddq_s32(x1, t2));
+    let o2 = vshrq_n_s32::<10>(vaddq_s32(x2, t1));
+    let o3 = vshrq_n_s32::<10>(vaddq_s32(x3, t0));
+    let o4 = vshrq_n_s32::<10>(vsubq_s32(x3, t0));
+    let o5 = vshrq_n_s32::<10>(vsubq_s32(x2, t1));
+    let o6 = vshrq_n_s32::<10>(vsubq_s32(x1, t2));
+    let o7 = vshrq_n_s32::<10>(vsubq_s32(x0, t3));
+
+    vst1q_s32(ptr, o0);
+    vst1q_s32(ptr.add(8), o1);
+    vst1q_s32(ptr.add(16), o2);
+    vst1q_s32(ptr.add(24), o3);
+    vst1q_s32(ptr.add(32), o4);
+    vst1q_s32(ptr.add(40), o5);
+    vst1q_s32(ptr.add(48), o6);
+    vst1q_s32(ptr.add(56), o7);
+
+    // Horizontal pass, split into two groups of four rows.
+    let out = out_vector.as_mut_ptr();
+    idct4x4_rows(o0, o1, o2, o3, out, stride);
+    idct4x4_rows(o4, o5, o6, o7, out.add(4 * stride), stride);
+
+    // Restore the "only the first 4x4 block is non-zero" contract, like the
+    // scalar implementation.
+    core::ptr::write_bytes(ptr.add(32), 0, 4);
+    core::ptr::write_bytes(ptr.add(40), 0, 4);
+    core::ptr::write_bytes(ptr.add(48), 0, 4);
+    core::ptr::write_bytes(ptr.add(56), 0, 4);
+}
+
+#[cfg(test)]
+mod idct4x4_neon_tests {
+    use super::idct4x4_neon;
+    use crate::idct::scalar::idct4x4;
+
+    #[test]
+    fn idct4x4_neon_matches_scalar() {
+        // xorshift32, keeps the test dependency-free.
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for case in 0..2000 {
+            let mut coeff = [0i32; 64];
+            for slot in coeff.iter_mut().take(32) {
+                *slot = (next() % 4096) as i32 - 2048;
+            }
+            let mut a = coeff;
+            let mut b = coeff;
+            let mut out_scalar = [0i16; 64];
+            let mut out_neon = [0i16; 64];
+            idct4x4(&mut a, &mut out_scalar, 8);
+            unsafe { idct4x4_neon(&mut b, &mut out_neon, 8) };
+            assert_eq!(out_scalar, out_neon, "mismatch in case {case}");
+            assert_eq!(a, b, "clobber mismatch in case {case}");
+        }
+    }
+}
